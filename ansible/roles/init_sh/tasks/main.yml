@@ -1,0 +1,189 @@
+---
+- name: Ensure shared storage directory exists
+  ansible.builtin.file:
+    path: /data/share16
+    state: directory
+
+- name: Write init.sh to shared storage
+  ansible.builtin.copy:
+    dest: /data/share16/init.sh
+    mode: '0755'
+    content: |
+      #!/bin/bash
+      # ===========================================
+      # init.sh
+      # Runs on every pod boot from shared storage
+      # Handles runtime setup, health checks,
+      # logging and GPU detection
+      # ===========================================
+
+      SHARED=/data/share16
+      LOG=$SHARED/logs/init-$(date +%Y%m%d-%H%M%S).log
+      mkdir -p $SHARED/logs
+
+      exec > >(tee -a $LOG) 2>&1
+
+      echo "=========================================="
+      echo " POD INIT STARTING"
+      echo " Hostname : $(hostname)"
+      echo " Date     : $(date)"
+      echo " Uptime   : $(uptime -p)"
+      echo "=========================================="
+
+      # ── 1. SHARED STORAGE CHECK ────────────────
+      echo ""
+      echo "[1] Checking shared storage..."
+
+      if mountpoint -q $SHARED; then
+        echo "  ✅ Shared storage mounted at $SHARED"
+        DISK=$(df -h $SHARED | awk 'NR==2 {print $5}' | tr -d '%')
+        echo "  📦 Disk usage: $DISK%"
+        if [ "$DISK" -gt 85 ]; then
+          echo "  ⚠️  WARNING: Shared storage over 85% full!"
+        fi
+      else
+        echo "  ❌ ERROR: Shared storage NOT mounted at $SHARED"
+        mount $SHARED || echo "  ❌ Remount failed — check volume attachment"
+      fi
+
+      # ── 2. GPU DETECTION ───────────────────────
+      echo ""
+      echo "[2] Checking GPU..."
+
+      if command -v nvidia-smi &> /dev/null; then
+        echo "  ✅ NVIDIA GPU detected:"
+        nvidia-smi --query-gpu=name,memory.total,memory.free,temperature.gpu \
+          --format=csv,noheader | while read line; do
+          echo "     $line"
+        done
+      else
+        echo "  ⚠️  No NVIDIA GPU found — running CPU only"
+      fi
+
+      # ── 3. SYSTEM RESOURCES ────────────────────
+      echo ""
+      echo "[3] System resources..."
+
+      TOTAL_MEM=$(free -h | awk 'NR==2{print $2}')
+      FREE_MEM=$(free -h | awk 'NR==2{print $4}')
+      CPU_CORES=$(nproc)
+      ROOT_DISK=$(df -h / | awk 'NR==2{print $5}')
+
+      echo "  🧠 RAM        : $FREE_MEM free of $TOTAL_MEM"
+      echo "  ⚙️  CPU Cores  : $CPU_CORES"
+      echo "  💾 Root Disk  : $ROOT_DISK used"
+
+      # ── 4. NETWORK CHECK ───────────────────────
+      echo ""
+      echo "[4] Checking network..."
+
+      if curl -fsSL --max-time 5 https://google.com > /dev/null 2>&1; then
+        echo "  ✅ Internet reachable"
+      else
+        echo "  ❌ No internet access!"
+      fi
+
+      echo "  🌐 IP Address : $(hostname -I | awk '{print $1}')"
+      echo "  📡 DNS Check  : $(dig +short google.com | head -1)"
+
+      # ── 5. ENVIRONMENT VARIABLES ───────────────
+      echo ""
+      echo "[5] Setting environment variables..."
+
+      cat > /etc/environment << 'ENVEOF'
+      SHARED_STORAGE=/data/share16
+      APP_ENV=production
+      LOG_DIR=/data/share16/logs
+      MODEL_DIR=/data/share16/models
+      ENVEOF
+
+      echo "  ✅ Environment variables set"
+
+      # ── 6. SHARED STORAGE FOLDER STRUCTURE ─────
+      echo ""
+      echo "[6] Ensuring shared storage folder structure..."
+
+      mkdir -p $SHARED/logs
+      mkdir -p $SHARED/models
+      mkdir -p $SHARED/checkpoints
+      mkdir -p $SHARED/outputs
+      mkdir -p $SHARED/configs
+
+      echo "  ✅ Folders ready:"
+      ls $SHARED
+
+      # ── 7. CLEANUP OLD LOGS ────────────────────
+      echo ""
+      echo "[7] Cleaning up old logs..."
+
+      find $SHARED/logs -name "init-*.log" -mtime +7 -delete
+      echo "  ✅ Logs older than 7 days removed"
+      echo "  📁 Current logs:"
+      ls -lh $SHARED/logs
+
+      # ── 8. POD METADATA ────────────────────────
+      echo ""
+      echo "[8] Writing pod metadata to shared storage..."
+
+      cat > $SHARED/last-pod-info.txt << METAEOF
+      Pod Hostname  : $(hostname)
+      Boot Time     : $(date)
+      IP Address    : $(hostname -I | awk '{print $1}')
+      CPU Cores     : $(nproc)
+      Total RAM     : $(free -h | awk 'NR==2{print $2}')
+      Root Disk     : $(df -h / | awk 'NR==2{print $5}') used
+      GPU           : $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo "None")
+      METAEOF
+
+      echo "  ✅ Pod metadata saved to $SHARED/last-pod-info.txt"
+
+      echo ""
+      echo "=========================================="
+      echo " POD INIT COMPLETED SUCCESSFULLY"
+      echo " Log saved to : $LOG"
+      echo " Timestamp    : $(date)"
+      echo "=========================================="
+
+- name: Register init.sh as systemd service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/pod-init.service
+    mode: '0644'
+    content: |
+      [Unit]
+      Description=Pod Init Script from Shared Storage
+      After=network.target
+      After=local-fs.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/bash /data/share16/init.sh
+      RemainAfterExit=yes
+      StandardOutput=journal
+      StandardError=journal
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: yes
+
+- name: Enable and start pod-init service
+  ansible.builtin.systemd:
+    name: pod-init
+    enabled: yes
+    state: started
+
+- name: Verify init.sh exists
+  ansible.builtin.stat:
+    path: /data/share16/init.sh
+  register: init_sh_file
+
+- name: Display result
+  ansible.builtin.debug:
+    msg:
+      - "init.sh written to shared storage successfully!"
+      - "Location : /data/share16/init.sh"
+      - "Exists   : {{ init_sh_file.stat.exists }}"
+      - "Mode     : {{ init_sh_file.stat.mode }}"
+      - "Runs on every pod boot via: pod-init.service"

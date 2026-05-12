@@ -1,0 +1,5 @@
+{
+  "name": "Init.sh Shared Storage",
+  "version": "1.0",
+  "description": "Writes an init.sh to shared storage that auto-runs on every pod boot"
+}
